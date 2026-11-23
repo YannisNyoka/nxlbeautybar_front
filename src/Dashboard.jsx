@@ -68,6 +68,7 @@ function Dashboard() {
   const [staff,       setStaff]      = useState([]);
   const [takenSlots,  setTakenSlots] = useState([]);
   const [weeklyHours, setWeeklyHours] = useState(null); // from /salon-settings — real open/close + closed days
+  const [monthlyHours, setMonthlyHours] = useState({});  // per-month open/close overrides: { 'YYYY-MM': { open, close } }
   const [loading,     setLoading]    = useState(true);
   const [servicesError, setServicesError] = useState('');
   const [submitting,  setSubmitting] = useState(false);
@@ -101,6 +102,7 @@ function Dashboard() {
           fetch(`${apiBase}/salon-settings`).then(r => r.json()).catch(() => ({ data: null })),
         ]);
         setWeeklyHours(settingsRes.data?.weeklyHours || null);
+        setMonthlyHours(settingsRes.data?.monthlyHours || {});
 
         if (svcRes) {
           const svcResult = await svcRes.json();
@@ -149,10 +151,14 @@ function Dashboard() {
   const totalPrice       = servicesTotal + surcharge; // what the customer is charged (server recalculates)
 
   // Real operating hours from /salon-settings, not a hardcoded guess.
-  // December: open days run 06:00–20:00 (mirrors getHoursForDate on the server).
+  // Mirrors getHoursForDate on the server: admin month override, then the
+  // built-in December hours (06:00–20:00), then the normal weekly hours.
   const getHoursForDate = (iso) => {
     const hours = (weeklyHours && weeklyHours[getDayKey(iso)]) || DEFAULT_DAY_HOURS;
-    return !hours.closed && iso.slice(5, 7) === '12' ? { ...hours, open: '06:00', close: '20:00' } : hours;
+    if (hours.closed) return hours;
+    const override = monthlyHours[iso.slice(0, 7)];
+    if (override) return { ...hours, open: override.open, close: override.close };
+    return iso.slice(5, 7) === '12' ? { ...hours, open: '06:00', close: '20:00' } : hours;
   };
   const isDayClosed = (iso) => getHoursForDate(iso).closed;
   const daySlots = selectedDate ? generateTimeSlots(getHoursForDate(selectedDate).open, getHoursForDate(selectedDate).close) : [];

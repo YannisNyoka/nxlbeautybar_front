@@ -384,6 +384,7 @@ const SECTION_TITLES = {
   'inventory':     'Inventory Management',
   'shop-revenue': 'Shop — Revenue',
   'analytics':    'Business Analytics',
+  'hours':        'Operating Hours',
 };
 
 const COLOR_MAP = {
@@ -474,6 +475,11 @@ function AdminDashboard() {
   const [growthData,     setGrowthData]     = useState(null);
   const [growthView,     setGrowthView]     = useState('week');
 
+  // ── Operating hours state ─────────────────────────────────────────────
+  const [hoursWeekly,  setHoursWeekly]  = useState(null);   // { mon:{open,close,closed}, ... }
+  const [hoursMonthly, setHoursMonthly] = useState([]);     // [{ month:'YYYY-MM', open, close }]
+  const [hoursSaving,  setHoursSaving]  = useState(false);
+
   // ── Inventory state ───────────────────────────────────────────────────
   const [inventory,    setInventory]    = useState(null);
   const [invHistory,   setInvHistory]   = useState([]);
@@ -497,6 +503,31 @@ function AdminDashboard() {
     } catch (e) { showToast(e.message, 'error'); }
     finally { setAnalyticsLoad(false); }
   }, [showToast]);
+
+  const loadHours = useCallback(async () => {
+    try {
+      const res = await apiRequest(`${API_BASE_URL}/salon-settings`);
+      setHoursWeekly(res.data.weeklyHours);
+      setHoursMonthly(Object.entries(res.data.monthlyHours || {}).sort().map(([month, h]) => ({ month, open:h.open, close:h.close })));
+    } catch (e) { showToast(e.message, 'error'); }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (activeSection === 'hours' && !hoursWeekly) loadHours();
+  }, [activeSection]);
+
+  const saveHours = async () => {
+    const months = hoursMonthly.map(m => m.month);
+    if (hoursMonthly.some(m => !m.month || !m.open || !m.close)) { showToast('Fill in the month, open and close time for every monthly override.', 'error'); return; }
+    if (new Set(months).size !== months.length) { showToast('Each month can only be listed once.', 'error'); return; }
+    setHoursSaving(true);
+    try {
+      const monthlyHours = Object.fromEntries(hoursMonthly.map(m => [m.month, { open:m.open, close:m.close }]));
+      await apiRequest(`${API_BASE_URL}/salon-settings`, { method:'PUT', body:JSON.stringify({ weeklyHours:hoursWeekly, monthlyHours }) });
+      showToast('Operating hours saved.');
+    } catch (e) { showToast(e.message, 'error'); }
+    finally { setHoursSaving(false); }
+  };
 
   useEffect(() => {
     if (activeSection === 'analytics' && !analyticsData && !analyticsLoad) {
@@ -963,6 +994,65 @@ function AdminDashboard() {
       </table></div>
     </section>
   );
+
+  const renderHours = () => {
+    const DAYS = [['mon','Monday'],['tue','Tuesday'],['wed','Wednesday'],['thu','Thursday'],['fri','Friday'],['sat','Saturday'],['sun','Sunday']];
+    if (!hoursWeekly) return <section className="panel"><div style={{textAlign:'center',padding:'3rem',color:'#94a3b8'}}>Loading operating hours…</div></section>;
+    const setDay = (day, patch) => setHoursWeekly(prev => ({ ...prev, [day]: { ...prev[day], ...patch } }));
+    const setMonth = (i, patch) => setHoursMonthly(prev => prev.map((m, idx) => idx === i ? { ...m, ...patch } : m));
+    const inputStyle = { padding:'0.45rem 0.6rem', border:'1px solid #cbd5e1', borderRadius:'8px', fontSize:'0.9rem' };
+    return (
+      <div style={{display:'flex',flexDirection:'column',gap:'1.5rem'}}>
+        <section className="panel">
+          <header><h3>🕐 Weekly Operating Hours</h3></header>
+          <p style={{margin:'0 0 1rem',fontSize:'0.8rem',color:'#64748b'}}>Normal opening hours for each day. Customers can only book slots inside these hours; the last slot must finish by closing time.</p>
+          <div className="table-responsive"><table>
+            <thead><tr><th>Day</th><th>Open</th><th>Close</th><th>Closed</th></tr></thead>
+            <tbody>
+              {DAYS.map(([key, label]) => {
+                const d = hoursWeekly[key];
+                return (
+                  <tr key={key}>
+                    <td style={{fontWeight:600}}>{label}</td>
+                    <td><input type="time" style={inputStyle} value={d.open} disabled={d.closed} onChange={e => setDay(key, { open:e.target.value })} /></td>
+                    <td><input type="time" style={inputStyle} value={d.close} disabled={d.closed} onChange={e => setDay(key, { close:e.target.value })} /></td>
+                    <td><input type="checkbox" checked={d.closed} onChange={e => setDay(key, { closed:e.target.checked })} /></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table></div>
+        </section>
+
+        <section className="panel">
+          <header>
+            <h3>📆 Month Overrides</h3>
+            <button className="btn primary" onClick={() => setHoursMonthly(prev => [...prev, { month:'', open:'07:00', close:'18:00' }])}>➕ Add Month</button>
+          </header>
+          <p style={{margin:'0 0 1rem',fontSize:'0.8rem',color:'#64748b'}}>
+            Extended hours for a specific month. They replace the weekly hours on every open day of that month; days marked Closed above stay closed.
+            December runs 06:00–20:00 automatically unless you override it here.
+          </p>
+          <div className="table-responsive"><table>
+            <thead><tr><th>Month</th><th>Open</th><th>Close</th><th>Actions</th></tr></thead>
+            <tbody>
+              {hoursMonthly.map((m, i) => (
+                <tr key={i}>
+                  <td><input type="month" style={inputStyle} value={m.month} onChange={e => setMonth(i, { month:e.target.value })} /></td>
+                  <td><input type="time" style={inputStyle} value={m.open} onChange={e => setMonth(i, { open:e.target.value })} /></td>
+                  <td><input type="time" style={inputStyle} value={m.close} onChange={e => setMonth(i, { close:e.target.value })} /></td>
+                  <td className="row-actions"><button className="action-btn delete-btn" onClick={() => setHoursMonthly(prev => prev.filter((_, idx) => idx !== i))}>Remove</button></td>
+                </tr>
+              ))}
+              {!hoursMonthly.length && <tr><td colSpan="4" className="empty-row">No month overrides — normal weekly hours apply.</td></tr>}
+            </tbody>
+          </table></div>
+        </section>
+
+        <div><button className="btn primary" disabled={hoursSaving} onClick={saveHours}>{hoursSaving ? 'Saving…' : '💾 Save Operating Hours'}</button></div>
+      </div>
+    );
+  };
 
   const renderPayments = () => (
     <section className="panel">
@@ -1997,6 +2087,7 @@ function AdminDashboard() {
       case 'staff':         return renderStaff();
       case 'clients':       return renderClients();
       case 'availability':  return renderAvailability();
+      case 'hours':         return renderHours();
       case 'payments':      return renderPayments();
       case 'notifications': return renderNotifications();
       case 'gallery':       return renderGallery();
@@ -2027,6 +2118,7 @@ function AdminDashboard() {
           <SidebarBtn icon="👩‍💼" label="Staff"         section="staff"         active={activeSection} onClick={setActiveSection} onNavigate={()=>setSidebarOpen(false)} />
           <SidebarBtn icon="🧑‍🤝‍🧑" label="Clients"      section="clients"       active={activeSection} onClick={setActiveSection} onNavigate={()=>setSidebarOpen(false)} />
           <SidebarBtn icon="🗓️" label="Availability"  section="availability"  active={activeSection} onClick={setActiveSection} onNavigate={()=>setSidebarOpen(false)} />
+          <SidebarBtn icon="🕐" label="Operating Hours" section="hours"        active={activeSection} onClick={setActiveSection} onNavigate={()=>setSidebarOpen(false)} />
           <SidebarBtn icon="💸" label="Payments"      section="payments"      active={activeSection} onClick={setActiveSection} onNavigate={()=>setSidebarOpen(false)} />
           <SidebarBtn icon="🔔" label="Activity Log"  section="notifications" active={activeSection} onClick={setActiveSection} onNavigate={()=>setSidebarOpen(false)} badge={unreadNotifCount||null} />
           <SidebarBtn icon="🖼️" label="Gallery"       section="gallery"       active={activeSection} onClick={setActiveSection} onNavigate={()=>setSidebarOpen(false)} />
