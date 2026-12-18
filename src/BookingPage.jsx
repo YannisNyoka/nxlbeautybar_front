@@ -3,7 +3,7 @@
  * Customers can browse services, pick a slot and book without creating an account.
  * Guest bookings are stored with guestEmail/guestPhone for admin visibility.
  */
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useSEO, serviceSchema, breadcrumbSchema } from './useSEO';
 import './BookingPage.css';
@@ -23,7 +23,18 @@ function generateTimeSlots(start = '07:00', end = '18:00', step = 30) {
   }
   return slots;
 }
-const ALL_SLOTS = generateTimeSlots();
+// Every 30-min slot a booking of `minutes` starting at `start` would occupy (mirrors generateSlotRange on the server).
+function slotRange(start, minutes, step = 30) {
+  const out = []; let [h, m] = start.split(':').map(Number);
+  for (let i = 0, n = Math.max(1, Math.ceil(minutes / step)); i < n; i++) {
+    out.push(`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`);
+    m += step; if (m >= 60) { h++; m -= 60; }
+  }
+  return out;
+}
+
+const DAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const DEFAULT_DAY_HOURS = { open: '07:00', close: '18:00', closed: false };
 
 function pad2(n) { return String(n).padStart(2,'0'); }
 function todayISO() { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`; }
@@ -52,6 +63,8 @@ export default function BookingPage() {
   const [services,    setServices]   = useState([]);
   const [staff,       setStaff]      = useState([]);
   const [takenSlots,  setTakenSlots] = useState([]);
+  const [weeklyHours,  setWeeklyHours]  = useState(null); // from /salon-settings
+  const [monthlyHours, setMonthlyHours] = useState({});   // per-month overrides { 'YYYY-MM': { open, close } }
   const [loading,     setLoading]    = useState(true);
   const [submitting,  setSubmitting] = useState(false);
   const [success,     setSuccess]    = useState(false);
@@ -82,7 +95,10 @@ export default function BookingPage() {
     Promise.all([
       fetch(`${API_BASE_URL}/services/public`).then(r => r.json()).catch(() => ({ data: [] })),
       fetch(`${API_BASE_URL}/employees/public`).then(r => r.json()).catch(() => ({ data: [] })),
-    ]).then(([svcData, staffData]) => {
+      fetch(`${API_BASE_URL}/salon-settings`).then(r => r.json()).catch(() => ({ data: null })),
+    ]).then(([svcData, staffData, settingsData]) => {
+      setWeeklyHours(settingsData.data?.weeklyHours || null);
+      setMonthlyHours(settingsData.data?.monthlyHours || {});
       setServices((svcData.data || []).filter(s => s.isActive !== false));
       setStaff((staffData.data || []).filter(s => s.isActive !== false));
     }).finally(() => setLoading(false));
@@ -94,19 +110,59 @@ export default function BookingPage() {
     }
   }, []);
 
-  useEffect(() => {
-    if (!selectedDate || !selectedStaff) return;
-    fetch(`${API_BASE_URL}/availability/slots?date=${selectedDate}&employeeId=${selectedStaff}`)
+  // Taken/blocked slots for the chosen date + staff — fetched on change, then kept
+  // fresh while the customer is on the time step so a slot someone else just booked
+  // disappears instead of only failing at submit.
+  const loadTakenSlots = useCallback(() => {
+    if (!selectedDate || !selectedStaff) return Promise.resolve();
+    return fetch(`${API_BASE_URL}/availability/slots?date=${selectedDate}&employeeId=${selectedStaff}&_=${Date.now()}`, { cache: 'no-store' })
       .then(r => r.json())
       .then(d => setTakenSlots(d.data || []))
       .catch(() => {});
   }, [selectedDate, selectedStaff]);
+
+  useEffect(() => { loadTakenSlots(); }, [loadTakenSlots]);
+
+  useEffect(() => {
+    if (step !== 1) return;
+    const id = setInterval(loadTakenSlots, 20000);
+    const onVisible = () => { if (document.visibilityState === 'visible') loadTakenSlots(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', loadTakenSlots);
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', loadTakenSlots); };
+  }, [step, loadTakenSlots]);
 
   const categories = ['all', ...new Set(services.map(s => s.category).filter(Boolean))];
   const filteredServices = filterCat === 'all' ? services : services.filter(s => s.category === filterCat);
   const selectedSvcObjs  = selectedServices.map(id => services.find(s => s._id === id)).filter(Boolean);
   const totalDuration    = selectedSvcObjs.reduce((sum, s) => sum + (s.durationMinutes || s.duration || 0), 0);
   const totalPrice       = selectedSvcObjs.reduce((sum, s) => sum + parseFloat(s.price || 0), 0);
+
+  // Operating hours — mirrors getHoursForDate on the server: admin month override,
+  // then the built-in December hours (06:00–20:00), then the weekly hours.
+  const getHoursForDate = (iso) => {
+    const hours = (weeklyHours && weeklyHours[DAY_KEYS[new Date(iso + 'T00:00:00').getDay()]]) || DEFAULT_DAY_HOURS;
+    if (hours.closed) return hours;
+    const override = monthlyHours[iso.slice(0, 7)];
+    if (override) return { ...hours, open: override.open, close: override.close };
+    return iso.slice(5, 7) === '12' ? { ...hours, open: '06:00', close: '20:00' } : hours;
+  };
+  const isDayClosed = (iso) => getHoursForDate(iso).closed;
+  const daySlots = selectedDate && !isDayClosed(selectedDate)
+    ? generateTimeSlots(getHoursForDate(selectedDate).open, getHoursForDate(selectedDate).close) : [];
+
+  // Only offer a start time if the customer's WHOLE booking fits: every 30-min slot
+  // it spans must be free and inside opening hours.
+  const isSlotUnavailable = (slot) =>
+    slotRange(slot, totalDuration || 30).some(t => takenSlots.includes(t) || !daySlots.includes(t));
+
+  // If a refresh shows the chosen time is no longer available, drop the selection.
+  useEffect(() => {
+    if (selectedTime && daySlots.length && isSlotUnavailable(selectedTime)) {
+      setSelectedTime('');
+      setError('That time was just taken — please pick another.');
+    }
+  }, [takenSlots, totalDuration]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleService = (id) => {
     setSelectedServices(prev => prev.includes(id) ? prev.filter(s => s !== id) : [...prev, id]);
@@ -142,7 +198,11 @@ export default function BookingPage() {
         }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) { setError(data.error || 'Booking failed. Please try again.'); return; }
+      if (!res.ok || !data.success) {
+        if (res.status === 409) { setStep(1); setSelectedTime(''); loadTakenSlots(); } // slot was taken — back to time picker
+        setError(data.error || 'Booking failed. Please try again.');
+        return;
+      }
       setSuccess(true);
     } catch { setError('Network error. Please check your connection.'); }
     finally { setSubmitting(false); }
@@ -272,7 +332,7 @@ export default function BookingPage() {
                 const day  = d.toLocaleDateString('en-ZA', { weekday: 'short' });
                 const date = d.getDate();
                 const isSelected = iso === selectedDate;
-                const isSun = d.getDay() === 0;
+                const isSun = isDayClosed(iso);
                 return (
                   <button key={iso} disabled={isSun}
                     className={`bp-date-btn ${isSelected ? 'selected' : ''} ${isSun ? 'disabled' : ''}`}
@@ -288,18 +348,28 @@ export default function BookingPage() {
             {selectedDate && (
               <>
                 <h3 className="bp-subsection">Select Time</h3>
-                <div className="bp-slots-grid">
-                  {ALL_SLOTS.map(slot => {
-                    const taken = takenSlots.includes(slot);
-                    return (
-                      <button key={slot} disabled={taken}
-                        className={`bp-slot ${selectedTime === slot ? 'selected' : ''} ${taken ? 'taken' : ''}`}
-                        onClick={() => !taken && setSelectedTime(slot)}>
-                        {slot}
-                      </button>
-                    );
-                  })}
-                </div>
+                {isDayClosed(selectedDate) ? (
+                  <p className="bp-empty">We're closed on this day — please pick another date.</p>
+                ) : (
+                  <div className="bp-slots-grid">
+                    {daySlots.map(slot => {
+                      const taken = isSlotUnavailable(slot);
+                      return (
+                        <button key={slot} disabled={taken}
+                          className={`bp-slot ${selectedTime === slot ? 'selected' : ''} ${taken ? 'taken' : ''}`}
+                          onClick={() => { if (!taken) { setSelectedTime(slot); setError(''); } }}>
+                          {slot}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {totalDuration > 30 && !isDayClosed(selectedDate) && (
+                  <p style={{ margin: '0.75rem 0 0', fontSize: '0.78rem', color: '#9e7060' }}>
+                    Only start times that fit your full {totalDuration}-minute booking are shown as available.
+                  </p>
+                )}
+                {error && <div className="bp-error-msg">{error}</div>}
               </>
             )}
 

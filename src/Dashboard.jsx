@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import './Dashboard.css';
 import './BookingPage.css';
 import { useAuth } from './AuthContext';
@@ -23,6 +23,16 @@ function generateTimeSlots(start = '07:00', end = '18:00', step = 30) {
     m += step; if (m >= 60) { h++; m -= 60; }
   }
   return slots;
+}
+
+// Every 30-min slot a booking of `minutes` starting at `start` would occupy (mirrors generateSlotRange on the server).
+function slotRange(start, minutes, step = 30) {
+  const out = []; let [h, m] = start.split(':').map(Number);
+  for (let i = 0, n = Math.max(1, Math.ceil(minutes / step)); i < n; i++) {
+    out.push(`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`);
+    m += step; if (m >= 60) { h++; m -= 60; }
+  }
+  return out;
 }
 
 function pad2(n) { return String(n).padStart(2,'0'); }
@@ -127,13 +137,28 @@ function Dashboard() {
     loadInitialData();
   }, [apiBase]);
 
-  useEffect(() => {
-    if (!selectedDate || !selectedStaff) return;
-    fetch(`${apiBase}/availability/slots?date=${selectedDate}&employeeId=${selectedStaff}`)
+  // Taken/blocked slots for the chosen date + staff. Fetched when they change,
+  // then kept fresh while the customer is on the time step (polling + when the
+  // tab regains focus), so a slot another client just booked disappears from
+  // the list instead of only failing at payment.
+  const loadTakenSlots = useCallback(() => {
+    if (!selectedDate || !selectedStaff) return Promise.resolve();
+    return fetch(`${apiBase}/availability/slots?date=${selectedDate}&employeeId=${selectedStaff}&_=${Date.now()}`, { cache: 'no-store' })
       .then(r => r.json())
       .then(d => setTakenSlots(d.data || []))
       .catch(() => {});
   }, [apiBase, selectedDate, selectedStaff]);
+
+  useEffect(() => { loadTakenSlots(); }, [loadTakenSlots]);
+
+  useEffect(() => {
+    if (step !== 2) return;
+    const id = setInterval(loadTakenSlots, 20000);
+    const onVisible = () => { if (document.visibilityState === 'visible') loadTakenSlots(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', loadTakenSlots);
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', loadTakenSlots); };
+  }, [step, loadTakenSlots]);
 
   const handleLogout = () => { try { localStorage.removeItem('token'); localStorage.removeItem('refreshToken'); } catch {} logout(); navigate('/login'); };
 
@@ -162,6 +187,22 @@ function Dashboard() {
   };
   const isDayClosed = (iso) => getHoursForDate(iso).closed;
   const daySlots = selectedDate ? generateTimeSlots(getHoursForDate(selectedDate).open, getHoursForDate(selectedDate).close) : [];
+
+  // A start time is only offered if the customer's WHOLE booking fits: every
+  // 30-min slot it spans must be free and still inside opening hours. (Checking
+  // just the start slot offered times that then overlapped a later booking.)
+  const isSlotUnavailable = (slot) => {
+    const range = slotRange(slot, totalDuration || 30);
+    return range.some(s => takenSlots.includes(s) || !daySlots.includes(s));
+  };
+
+  // If a refresh shows the chosen time is no longer available, drop the selection.
+  useEffect(() => {
+    if (selectedTime && daySlots.length && isSlotUnavailable(selectedTime)) {
+      setSelectedTime('');
+      setError('That time was just taken — please pick another.');
+    }
+  }, [takenSlots, totalDuration]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleService = (id) => {
     setSelectedServices(prev => prev.includes(id) ? prev.filter(s => s !== id) : [...prev, id]);
@@ -236,10 +277,31 @@ function Dashboard() {
     finally { setSubmitting(false); }
   };
 
+  // Re-verify the chosen slot with the server right before moving on, so a slot
+  // taken in the last few seconds is caught here, not at payment.
+  const handleContinueToDetails = async () => {
+    setError('');
+    try {
+      const res = await apiFetch(`${apiBase}/appointments/check-availability`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: selectedDate, time: selectedTime, employeeId: selectedStaff === 'any' ? undefined : selectedStaff, serviceIds: selectedServices }),
+      });
+      const data = res ? await res.json() : null;
+      if (data && data.success && data.available === false) {
+        setSelectedTime('');
+        await loadTakenSlots();
+        setError(data.message || 'That time is no longer available — please pick another.');
+        return;
+      }
+    } catch { /* network hiccup: the server re-checks when the booking is created */ }
+    setStep(3);
+  };
+
   const canProceed0 = selectedServices.length > 0;
   const canProceed1 = !!selectedStaff;
   const canProceed2 = selectedDate && selectedTime;
-  const fullyBooked  = selectedDate && !isDayClosed(selectedDate) && daySlots.length > 0 && daySlots.every(slot => takenSlots.includes(slot));
+  const fullyBooked  = selectedDate && !isDayClosed(selectedDate) && daySlots.length > 0 && daySlots.every(isSlotUnavailable);
 
   return (
     <div className="dashboard-container">
@@ -399,17 +461,23 @@ function Dashboard() {
                   ) : (
                     <div className="bp-slots-grid">
                       {daySlots.map(slot => {
-                        const taken = takenSlots.includes(slot);
+                        const taken = isSlotUnavailable(slot);
                         return (
                           <button key={slot} disabled={taken}
                             className={`bp-slot ${selectedTime === slot ? 'selected' : ''} ${taken ? 'taken' : ''}`}
-                            onClick={() => !taken && setSelectedTime(slot)}>
+                            onClick={() => { if (!taken) { setSelectedTime(slot); setError(''); } }}>
                             {slot}
                           </button>
                         );
                       })}
                     </div>
                   )}
+                  {totalDuration > 30 && !isDayClosed(selectedDate) && !fullyBooked && (
+                    <p style={{ margin: '0.75rem 0 0', fontSize: '0.78rem', color: '#9e7060' }}>
+                      Only start times that fit your full {totalDuration}-minute booking are shown as available.
+                    </p>
+                  )}
+                  {error && <div className="bp-error-msg">{error}</div>}
                 </>
               )}
 
@@ -424,7 +492,7 @@ function Dashboard() {
               <div className="bp-nav-row">
                 <button className="bp-btn-outline" onClick={() => setStep(1)}>← Back</button>
                 {canProceed2 && (
-                  <button className="bp-btn-gold" onClick={() => setStep(3)}>Next: Your Details →</button>
+                  <button className="bp-btn-gold" onClick={handleContinueToDetails}>Next: Your Details →</button>
                 )}
               </div>
             </div>

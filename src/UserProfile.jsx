@@ -369,7 +369,8 @@ export default function UserProfile() {
       ? (rescheduleAppt.employeeId._id || rescheduleAppt.employeeId.$oid)
       : rescheduleAppt.employeeId;
     if (!empId) { setRescheduleTakenSlots([]); return; }
-    fetch(`${API_BASE_URL}/availability/slots?date=${rescheduleForm.date}&employeeId=${empId}`)
+    // excludeAppointmentId: this booking's own slots must not block moving it (e.g. shifting by 30 min)
+    fetch(`${API_BASE_URL}/availability/slots?date=${rescheduleForm.date}&employeeId=${empId}&excludeAppointmentId=${rescheduleAppt._id}&_=${Date.now()}`, { cache: 'no-store' })
       .then(r => r.json())
       .then(d => setRescheduleTakenSlots(d.data || []))
       .catch(() => setRescheduleTakenSlots([]));
@@ -834,8 +835,12 @@ export default function UserProfile() {
                 onChange={e => setRescheduleForm(f => ({ ...f, time: e.target.value }))}>
                 <option value="">Choose a time</option>
                 {PRESET_TIMES.map(t => {
-                  const isOwnCurrentSlot = rescheduleForm.date === toDateInput(rescheduleAppt.date) && t === rescheduleAppt.time;
-                  const isUnavailable = rescheduleTakenSlots.includes(t) && !isOwnCurrentSlot;
+                  // Unavailable if ANY 30-min slot the booking would span is taken (not just its start time).
+                  const spanSlots = Array.from({ length: Math.max(1, Math.ceil((rescheduleAppt.totalDuration || 30) / 30)) }, (_, i) => {
+                    const [h, m] = t.split(':').map(Number); const mins = h * 60 + m + i * 30;
+                    return `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`;
+                  });
+                  const isUnavailable = spanSlots.some(x => rescheduleTakenSlots.includes(x));
                   return (
                     <option key={t} value={t} disabled={isUnavailable}>
                       {t}{isUnavailable ? ' — unavailable' : ''}

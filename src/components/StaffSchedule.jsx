@@ -5,11 +5,25 @@
 import { useState, useEffect, useCallback } from 'react';
 import { authFetch } from '../lib/api';
 
-const HOUR_SLOTS = Array.from({ length: 22 }, (_, i) => {
-  const h = Math.floor(i / 2) + 7; // 07:00 – 17:30
-  const m = i % 2 === 0 ? '00' : '30';
-  return `${String(h).padStart(2,'0')}:${m}`;
-});
+// The grid used to be a fixed 07:00–17:30, so bookings outside it (e.g. a 06:00
+// December booking, or anything from 18:00) silently never appeared. Now it
+// covers 06:00–21:00 by default and stretches to include every booking/blocked
+// time actually on screen, so nothing can fall off the edge.
+const toMin = (t) => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
+const fromMin = (v) => `${String(Math.floor(v / 60)).padStart(2,'0')}:${String(v % 60).padStart(2,'0')}`;
+function buildSlots(times = []) {
+  let start = 6 * 60, end = 20 * 60 + 30; // last row 20:30 (21:00 close)
+  for (const t of times) {
+    if (!/^\d{1,2}:\d{2}$/.test(t || '')) continue;
+    const v = Math.floor(toMin(t) / 30) * 30;
+    start = Math.min(start, v); end = Math.max(end, v);
+  }
+  const out = [];
+  for (let v = start; v <= end; v += 30) out.push(fromMin(v));
+  return out;
+}
+// A booking belongs to the row whose half-hour it starts in (so 09:15 shows in the 09:00 row).
+const inSlot = (time, slot) => { const d = toMin(time) - toMin(slot); return d >= 0 && d < 30; };
 
 const COLORS = ['#6366f1','#f59e0b','#10b981','#ef4444','#8b5cf6','#ec4899','#14b8a6','#f97316'];
 
@@ -96,6 +110,7 @@ export default function StaffSchedule({ staff = [], services = [] }) {
   const renderDaily = () => {
     const empData = overview?.staff || [];
     const slotPx  = 52; // px per 30-min slot
+    const daySlots = buildSlots(empData.flatMap(e => [...(e.appointments || []).map(a => a.time), ...(e.blockedSlots || [])]));
 
     return (
       <div>
@@ -135,7 +150,7 @@ export default function StaffSchedule({ staff = [], services = [] }) {
               ))}
 
               {/* Time slots */}
-              {HOUR_SLOTS.map((slot, si) => (
+              {daySlots.map((slot, si) => (
                 <>
                   {/* Time label */}
                   <div key={`t-${slot}`} style={{borderBottom:'1px solid #f1f5f9',padding:'0 0.5rem',height:`${slotPx}px`,display:'flex',alignItems:'center',fontSize:'0.68rem',color:'#94a3b8',fontWeight:600,background:slot.endsWith(':00')?'#fafafa':'#fff'}}>
@@ -143,7 +158,7 @@ export default function StaffSchedule({ staff = [], services = [] }) {
                   </div>
                   {/* Staff columns */}
                   {empData.map((emp, i) => {
-                    const appt    = emp.appointments.find(a => a.time === slot);
+                    const appt    = emp.appointments.find(a => inSlot(a.time, slot));
                     const blocked = emp.blockedSlots.includes(slot);
                     const color   = COLORS[i % COLORS.length];
                     return (
@@ -217,14 +232,14 @@ export default function StaffSchedule({ staff = [], services = [] }) {
                   ))}
 
                   {/* Slots */}
-                  {HOUR_SLOTS.map(slot => (
+                  {buildSlots([...(empSchedule?.appointments || []).map(a => a.time), ...(empSchedule?.blockedSlots || []).map(b => b.time)]).map(slot => (
                     <>
                       <div key={`t-${slot}`} style={{...tdStyle,fontSize:'0.65rem',color:'#94a3b8',fontWeight:600,background:slot.endsWith(':00')?'#fafafa':'#fff',justifyContent:'center',display:'flex',alignItems:'center'}}>
                         {slot.endsWith(':00') ? slot : ''}
                       </div>
                       {weekDays.map(d => {
                         if (!empSchedule) return <div key={`${d}-${slot}`} style={{...tdStyle,height:'40px'}} />;
-                        const appt    = empSchedule.appointments?.find(a => a.date===d && a.time===slot);
+                        const appt    = empSchedule.appointments?.find(a => a.date===d && inSlot(a.time, slot));
                         const blocked = empSchedule.blockedSlots?.find(b => b.date===d && b.time===slot);
                         return (
                           <div key={`${d}-${slot}`} style={{...tdStyle,height:'40px',position:'relative',background:d===todayISO()&&slot.endsWith(':00')?'#f0f9ff':blocked?'#fef2f2':slot.endsWith(':00')?'#fafafa':'#fff'}}>
