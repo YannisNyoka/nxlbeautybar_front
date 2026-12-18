@@ -151,10 +151,23 @@ export default function BookingPage() {
   const daySlots = selectedDate && !isDayClosed(selectedDate)
     ? generateTimeSlots(getHoursForDate(selectedDate).open, getHoursForDate(selectedDate).close) : [];
 
-  // Only offer a start time if the customer's WHOLE booking fits: every 30-min slot
-  // it spans must be free and inside opening hours.
-  const isSlotUnavailable = (slot) =>
-    slotRange(slot, totalDuration || 30).some(t => takenSlots.includes(t) || !daySlots.includes(t));
+  // TAKEN slots (held by someone else) are greyed out. A free slot that just doesn't
+  // FIT the chosen service (would run into the next booking or past closing) stays
+  // looking free; clicking it explains why — free time never looks booked.
+  const toMin = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+  const fromMin = (v) => `${pad2(Math.floor(v / 60))}:${pad2(v % 60)}`;
+  const isSlotTaken = (slot) => takenSlots.includes(slot);
+  const fitProblem = (slot) => {
+    const range = slotRange(slot, totalDuration || 30);
+    const end = fromMin(toMin(slot) + (totalDuration || 30));
+    const clash = range.find(t => takenSlots.includes(t));
+    if (clash) return `A ${totalDuration}-minute booking starting at ${slot} would run into another booking at ${clash} (it would end at ${end}). Please choose an earlier start time or another day.`;
+    if (range.some(t => !daySlots.includes(t))) return `A ${totalDuration}-minute booking starting at ${slot} would end at ${end}, after closing time (${getHoursForDate(selectedDate).close}). Please choose an earlier start time.`;
+    return '';
+  };
+  const isSlotUnavailable = (slot) => isSlotTaken(slot) || !!fitProblem(slot);
+  const selectedRange = selectedTime ? slotRange(selectedTime, totalDuration || 30) : [];
+  const selectedEnd = selectedTime ? fromMin(toMin(selectedTime) + (totalDuration || 30)) : '';
 
   // If a refresh shows the chosen time is no longer available, drop the selection.
   useEffect(() => {
@@ -353,20 +366,32 @@ export default function BookingPage() {
                 ) : (
                   <div className="bp-slots-grid">
                     {daySlots.map(slot => {
-                      const taken = isSlotUnavailable(slot);
+                      const taken = isSlotTaken(slot);
+                      const isStart = selectedTime === slot;
+                      const inRange = !isStart && selectedRange.includes(slot); // rest of the chosen booking
                       return (
                         <button key={slot} disabled={taken}
-                          className={`bp-slot ${selectedTime === slot ? 'selected' : ''} ${taken ? 'taken' : ''}`}
-                          onClick={() => { if (!taken) { setSelectedTime(slot); setError(''); } }}>
+                          className={`bp-slot ${isStart ? 'selected' : ''} ${inRange ? 'in-range' : ''} ${taken ? 'taken' : ''}`}
+                          onClick={() => {
+                            if (taken) return;
+                            const problem = fitProblem(slot);
+                            if (problem) { setError(problem); return; }
+                            setSelectedTime(slot); setError('');
+                          }}>
                           {slot}
                         </button>
                       );
                     })}
                   </div>
                 )}
-                {totalDuration > 30 && !isDayClosed(selectedDate) && (
+                {selectedTime && totalDuration > 30 && (
+                  <p style={{ margin: '0.75rem 0 0', fontSize: '0.85rem', color: '#6b3528', fontWeight: 600 }}>
+                    Your {totalDuration}-minute appointment: {selectedTime} – {selectedEnd}
+                  </p>
+                )}
+                {!selectedTime && totalDuration > 30 && !isDayClosed(selectedDate) && (
                   <p style={{ margin: '0.75rem 0 0', fontSize: '0.78rem', color: '#9e7060' }}>
-                    Only start times that fit your full {totalDuration}-minute booking are shown as available.
+                    Times are start times — your {totalDuration}-minute appointment will run on from the time you pick.
                   </p>
                 )}
                 {error && <div className="bp-error-msg">{error}</div>}

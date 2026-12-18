@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import './Dashboard.css';
 import './BookingPage.css';
 import { useAuth } from './AuthContext';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { authFetch, API_BASE_URL } from './lib/api';
 
 const DAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
@@ -34,6 +34,9 @@ function slotRange(start, minutes, step = 30) {
   }
   return out;
 }
+
+const toMinutes = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+const fromMinutes = (v) => `${String(Math.floor(v / 60)).padStart(2,'0')}:${String(v % 60).padStart(2,'0')}`;
 
 function pad2(n) { return String(n).padStart(2,'0'); }
 function todayISO() { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`; }
@@ -68,12 +71,49 @@ async function apiFetch(url, options = {}) {
 
 const STEP_LABELS = ['Services', 'Staff', 'Date & Time', 'Details', 'Review'];
 
+// The in-progress booking is saved to sessionStorage so a page refresh doesn't
+// throw the customer back to step 1. sessionStorage is per browser tab and is
+// cleared when the tab closes; the draft is also cleared once the booking is created.
+const DRAFT_KEY = 'nxl-booking-draft';
+function loadDraft() {
+  try {
+    const d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || '{}');
+    const earliest = addDays(todayISO(), 1);
+    if (d.selectedDate && d.selectedDate < earliest) { // saved date is now in the past
+      d.selectedDate = earliest; d.selectedTime = '';
+      if (d.step > 2) d.step = 2;
+    }
+    if (d.viewMonth && d.viewMonth < earliest.slice(0, 7) + '-01') d.viewMonth = earliest.slice(0, 7) + '-01';
+    return d;
+  } catch { return {}; }
+}
+
 function Dashboard() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const apiBase = API_BASE_URL;
 
-  const [step,        setStep]       = useState(0);
+  const [draft] = useState(loadDraft); // read once on page load
+
+  // The current step lives in the URL (?step=1…5) so the browser Back/Forward
+  // buttons move between booking steps and a step can be linked to directly.
+  // Internally steps are 0-based; the URL shows 1-based to match the labels.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlStep = parseInt(searchParams.get('step'), 10);
+  const step = urlStep >= 1 && urlStep <= STEP_LABELS.length ? urlStep - 1 : 0;
+  // Moving forward/back pushes a history entry; corrections (e.g. bouncing back
+  // to an incomplete step) pass { replace: true } so they don't clutter history.
+  const setStep = useCallback((next, { replace = false } = {}) => {
+    const n = typeof next === 'function' ? next(step) : next;
+    if (n === step) return;
+    setSearchParams(prev => { const p = new URLSearchParams(prev); p.set('step', String(n + 1)); return p; }, { replace });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [step, setSearchParams]);
+
+  // Plain /dashboard (no ?step) resumes a saved draft's step, as before.
+  useEffect(() => {
+    if (!searchParams.get('step') && draft.step) setStep(draft.step, { replace: true });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const [services,    setServices]   = useState([]);
   const [staff,       setStaff]      = useState([]);
   const [takenSlots,  setTakenSlots] = useState([]);
@@ -85,22 +125,22 @@ function Dashboard() {
   const [error,       setError]      = useState('');
 
   // Step 0 — service selection
-  const [selectedServices, setSelectedServices] = useState([]);
-  const [filterCat,        setFilterCat]        = useState('all');
+  const [selectedServices, setSelectedServices] = useState(draft.selectedServices || []);
+  const [filterCat,        setFilterCat]        = useState(draft.filterCat || 'all');
 
   // Step 1 — staff
-  const [selectedStaff, setSelectedStaff] = useState('');
+  const [selectedStaff, setSelectedStaff] = useState(draft.selectedStaff || '');
 
   // Step 2 — date/time
-  const [selectedDate,  setSelectedDate]  = useState(addDays(todayISO(), 1));
-  const [viewMonth, setViewMonth] = useState(addDays(todayISO(), 1).slice(0, 7) + '-01'); // first day of the month being viewed
-  const [selectedTime,  setSelectedTime]  = useState('');
+  const [selectedDate,  setSelectedDate]  = useState(draft.selectedDate || addDays(todayISO(), 1));
+  const [viewMonth, setViewMonth] = useState(draft.viewMonth || addDays(todayISO(), 1).slice(0, 7) + '-01'); // first day of the month being viewed
+  const [selectedTime,  setSelectedTime]  = useState(draft.selectedTime || '');
 
   // Step 3 — details
-  const [notes, setNotes] = useState('');
+  const [notes, setNotes] = useState(draft.notes || '');
 
   // Step 4 — review
-  const [contactNumber, setContactNumber] = useState('');
+  const [contactNumber, setContactNumber] = useState(draft.contactNumber || '');
   const [phoneError,    setPhoneError]    = useState('');
 
   useEffect(() => {
@@ -137,6 +177,30 @@ function Dashboard() {
     loadInitialData();
   }, [apiBase]);
 
+  // Save the in-progress booking on every change so a refresh resumes where the customer was.
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ step, selectedServices, filterCat, selectedStaff, selectedDate, viewMonth, selectedTime, notes, contactNumber }));
+    } catch { /* storage full/blocked — just don't persist */ }
+  }, [step, selectedServices, filterCat, selectedStaff, selectedDate, viewMonth, selectedTime, notes, contactNumber]);
+
+  // Whenever the step changes (Next/Back buttons, browser Back/Forward, a typed or
+  // shared ?step= link, or a restored draft), make sure every earlier step is
+  // complete; if not, send the customer back to the first incomplete one. Also
+  // drops services or staff that no longer exist.
+  useEffect(() => {
+    if (loading) return;
+    const validSvc = selectedServices.filter(id => services.some(s => s._id === id));
+    if (validSvc.length !== selectedServices.length) setSelectedServices(validSvc);
+    const staffOk = selectedStaff === 'any' || staff.some(s => s._id === selectedStaff);
+    if (selectedStaff && !staffOk) setSelectedStaff('');
+    let target = step;
+    if (target > 0 && !validSvc.length) target = 0;
+    else if (target > 1 && !(selectedStaff && staffOk)) target = 1;
+    else if (target > 2 && !(selectedDate && selectedTime)) target = 2;
+    if (target !== step) setStep(target, { replace: true });
+  }, [loading, step]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Taken/blocked slots for the chosen date + staff. Fetched when they change,
   // then kept fresh while the customer is on the time step (polling + when the
   // tab regains focus), so a slot another client just booked disappears from
@@ -160,7 +224,7 @@ function Dashboard() {
     return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', loadTakenSlots); };
   }, [step, loadTakenSlots]);
 
-  const handleLogout = () => { try { localStorage.removeItem('token'); localStorage.removeItem('refreshToken'); } catch {} logout(); navigate('/login'); };
+  const handleLogout = () => { try { localStorage.removeItem('token'); localStorage.removeItem('refreshToken'); sessionStorage.removeItem(DRAFT_KEY); } catch {} logout(); navigate('/login'); };
 
   // Category values in the database are inconsistently cased/spaced
   // ("Manicure", "manicure", "Manicure " all exist as separate stored
@@ -188,13 +252,23 @@ function Dashboard() {
   const isDayClosed = (iso) => getHoursForDate(iso).closed;
   const daySlots = selectedDate ? generateTimeSlots(getHoursForDate(selectedDate).open, getHoursForDate(selectedDate).close) : [];
 
-  // A start time is only offered if the customer's WHOLE booking fits: every
-  // 30-min slot it spans must be free and still inside opening hours. (Checking
-  // just the start slot offered times that then overlapped a later booking.)
-  const isSlotUnavailable = (slot) => {
+  // Two different things:
+  //  - a slot is TAKEN if someone else holds it → greyed out, can't be clicked.
+  //  - a free slot may still not FIT the customer's booking (a 60-min service at
+  //    06:30 would run into a 07:00 booking). Those stay looking free; clicking one
+  //    explains why it doesn't fit, so free time never looks booked.
+  const isSlotTaken = (slot) => takenSlots.includes(slot);
+  const fitProblem = (slot) => {
     const range = slotRange(slot, totalDuration || 30);
-    return range.some(s => takenSlots.includes(s) || !daySlots.includes(s));
+    const end = fromMinutes(toMinutes(slot) + (totalDuration || 30));
+    const clash = range.find(s => takenSlots.includes(s));
+    if (clash) return `A ${totalDuration}-minute booking starting at ${slot} would run into another booking at ${clash} (it would end at ${end}). Please choose an earlier start time or another day.`;
+    if (range.some(s => !daySlots.includes(s))) return `A ${totalDuration}-minute booking starting at ${slot} would end at ${end}, after closing time (${getHoursForDate(selectedDate).close}). Please choose an earlier start time.`;
+    return '';
   };
+  const isSlotUnavailable = (slot) => isSlotTaken(slot) || !!fitProblem(slot);
+  const selectedRange = selectedTime ? slotRange(selectedTime, totalDuration || 30) : [];
+  const selectedEnd = selectedTime ? fromMinutes(toMinutes(selectedTime) + (totalDuration || 30)) : '';
 
   // If a refresh shows the chosen time is no longer available, drop the selection.
   useEffect(() => {
@@ -261,6 +335,7 @@ function Dashboard() {
         return;
       }
       const appointmentId = data.data?._id || data.data?.id;
+      try { sessionStorage.removeItem(DRAFT_KEY); } catch {} // booking created — start fresh next time
       const selectedEmployeeName = staff.find(s => s._id === selectedStaff)?.name || 'Any Available';
       navigate('/payment', {
         state: {
@@ -461,20 +536,32 @@ function Dashboard() {
                   ) : (
                     <div className="bp-slots-grid">
                       {daySlots.map(slot => {
-                        const taken = isSlotUnavailable(slot);
+                        const taken = isSlotTaken(slot);
+                        const isStart = selectedTime === slot;
+                        const inRange = !isStart && selectedRange.includes(slot); // rest of the chosen booking
                         return (
                           <button key={slot} disabled={taken}
-                            className={`bp-slot ${selectedTime === slot ? 'selected' : ''} ${taken ? 'taken' : ''}`}
-                            onClick={() => { if (!taken) { setSelectedTime(slot); setError(''); } }}>
+                            className={`bp-slot ${isStart ? 'selected' : ''} ${inRange ? 'in-range' : ''} ${taken ? 'taken' : ''}`}
+                            onClick={() => {
+                              if (taken) return;
+                              const problem = fitProblem(slot);
+                              if (problem) { setError(problem); return; }
+                              setSelectedTime(slot); setError('');
+                            }}>
                             {slot}
                           </button>
                         );
                       })}
                     </div>
                   )}
-                  {totalDuration > 30 && !isDayClosed(selectedDate) && !fullyBooked && (
+                  {selectedTime && totalDuration > 30 && (
+                    <p style={{ margin: '0.75rem 0 0', fontSize: '0.85rem', color: '#6b3528', fontWeight: 600 }}>
+                      Your {totalDuration}-minute appointment: {selectedTime} – {selectedEnd}
+                    </p>
+                  )}
+                  {!selectedTime && totalDuration > 30 && !isDayClosed(selectedDate) && !fullyBooked && (
                     <p style={{ margin: '0.75rem 0 0', fontSize: '0.78rem', color: '#9e7060' }}>
-                      Only start times that fit your full {totalDuration}-minute booking are shown as available.
+                      Times are start times — your {totalDuration}-minute appointment will run on from the time you pick.
                     </p>
                   )}
                   {error && <div className="bp-error-msg">{error}</div>}

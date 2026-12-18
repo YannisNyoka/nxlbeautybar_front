@@ -464,6 +464,8 @@
 .bp-slot:hover:not(:disabled) { border-color: var(--bp-light); }
 .bp-slot.selected { background: linear-gradient(135deg, #6b3528, #a0502e); border-color: transparent; color: #fff; }
 .bp-slot.taken { opacity: 0.35; text-decoration: line-through; cursor: not-allowed; }
+/* The rest of the half-hours a selected booking covers (e.g. 06:30 for a 60-min booking at 06:00). */
+.bp-slot.in-range { background: rgba(160, 80, 46, 0.14); border-color: #a0502e; color: #6b3528; }
 
 .bp-offpeak-note {
   margin-top: 1rem;
